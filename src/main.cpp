@@ -25,7 +25,7 @@
 #define ENC_CLK_PIN PA15
 #define ENC_SW_PIN PB4
 
-#define TRIAC_PIN PB1
+#define TRIAC_PIN PA1
 #define FAN_PWM_PIN PA7
 #define PROTECT_PIN PB0
 
@@ -58,9 +58,10 @@
 #define DISPLAY_INTERVAL 100
 
 #define FAN_COOL_SPEED 77
-#define FAN_MIN 90
+#define FAN_MIN 144
 #define FAN_MAX 255
-#define FAN_INV true
+
+bool FAN_INV = false;
 
 #define BEEP_ENABLE true
 #define DEFAULT_BUZZ_MS 200
@@ -189,6 +190,12 @@ uint8_t time2sleep = TIME2SLEEP;
 uint8_t time2off = TIME2OFF;
 uint8_t fanOutput;
 uint16_t goneSeconds = 0;
+
+int8_t lastEncoderPos = 0;
+uint32_t riseCheckStart = 0;
+float riseCheckBaseTemp = 0;
+bool riseCheckActive = false;
+
 uint32_t sleepmillis = 0;
 uint32_t sensorPreviousMillis = 0;
 uint32_t displayPreviousMillis = 0;
@@ -427,7 +434,7 @@ void STARTCheck()
 // ============================================================================
 void Protect()
 {
-  
+
   if (armed && staticsafetycheck == true && dynamicsfetycheck == true)
   {
     digitalWrite(PROTECT_PIN, HIGH);
@@ -436,6 +443,35 @@ void Protect()
   {
     digitalWrite(PROTECT_PIN, LOW);
     armed = false;
+  }
+
+  return;
+
+   if (!armed || mode == MODE_OFF) 
+  {
+    riseCheckActive = false;
+    return;
+  }
+
+  if (!riseCheckActive && (uint8_t)Output > 0)  // Power just applied
+  {
+    riseCheckActive = true;
+    riseCheckStart = millis();
+    riseCheckBaseTemp = CurrentTemp;
+    return;
+  }
+
+  if (riseCheckActive && (millis() - riseCheckStart) >= 10000UL)  // 10s window
+  {
+    if (CurrentTemp - riseCheckBaseTemp < 5.0f)  // Less than 5C rise
+    {
+      armed = false;
+      mode = MODE_OFF;
+      setTriacPower(0);
+      const char *NoRise[] = {"HEATER FAULT", "CHECK ELEMENT"};
+      MessageScreen(NoRise, 2);
+    }
+    riseCheckActive = false;  // Reset — only check once per arming
   }
 }
 
@@ -475,6 +511,10 @@ void SENSORCheck()
 
   onStand = !digitalRead(REED_PIN);
 
+  SmoothedTEMP = rawTemp;
+
+  CurrentTemp = rawTemp + (float)TempOffset;
+
   if (isnan(rawTemp)) // open thermocouple / wiring fault
   {
     if (armed)
@@ -487,25 +527,30 @@ void SENSORCheck()
     return;
   }
 
-  if (!tempInit)
-  {
-    SmoothedTEMP = rawTemp;
-    tempInit = true;
-  }
-  else
-  {
-    SmoothedTEMP += SMOOTHIE * (rawTemp - SmoothedTEMP);
-  }
-
-  CurrentTemp = SmoothedTEMP + (float)TempOffset;
-
-  if (CurrentTemp > 550.0f && armed)
+  if (CurrentTemp > (TEMP_MAX + 20) && armed)
   {
     armed = false;
     mode = MODE_OFF;
     setTriacPower(0);
     MessageScreen(OverTEMPmessage, 2);
   }
+
+  /*
+
+
+    if (!tempInit)
+    {
+      SmoothedTEMP = rawTemp;
+      tempInit = true;
+    }
+    else
+    {
+      SmoothedTEMP += SMOOTHIE * (rawTemp - SmoothedTEMP);
+    }
+
+    CurrentTemp = SmoothedTEMP + (float)TempOffset;
+
+      */
 }
 
 // ============================================================================
@@ -540,6 +585,15 @@ void Thermostat()
       (gap < 25) ? consKi : aggKi,
       (gap < 25) ? consKd : aggKd);
   ctrl.Compute();
+
+  uint8_t powerLimit = 100; // Default: no limit
+
+  if (!tempInit || (SetTemp - CurrentTemp) > 100)
+  {
+    powerLimit = 50; // Cap at 50% if startup or large gap
+  }
+
+  Output = min(Output, (double)powerLimit);
 
   if (mode == MODE_RUN && gap <= 3)
     mode = MODE_HOLD;
@@ -581,6 +635,16 @@ void FanControl()
   else
   {
     fanOutput = potPWM;
+    if (fanOutput >= 254)
+    {
+      analogWrite(FAN_PWM_PIN, 255);
+      return;
+    }
+    if (fanOutput <= FAN_MIN && mode == MODE_SLEEP)
+    {
+      analogWrite(FAN_PWM_PIN, 0);
+      return;
+    }
     analogWrite(FAN_PWM_PIN, (FAN_INV) ? 255 - fanOutput : fanOutput);
   }
 }
@@ -622,6 +686,14 @@ void SLEEPCheck()
 
   goneSeconds = (millis() - sleepmillis) / 1000UL;
 
+  int8_t currentPos = encoder.getPosition();
+
+  if (currentPos != lastEncoderPos && mode != MODE_SLEEP && mode != MODE_OFF)
+  {
+    lastEncoderPos = currentPos;
+    sleepmillis = millis(); // Reset sleep counter on any rotation
+  }
+
   if (mode != MODE_SLEEP && mode != MODE_OFF && time2sleep > 0 && (goneSeconds / 60) >= time2sleep) // TIME SLEEP
   {
     mode = MODE_SLEEP;
@@ -629,6 +701,7 @@ void SLEEPCheck()
     standSleep = false;
     setTriacPower(0);
     BUZZ(400, 2);
+    lastEncoderPos = 0;
   }
 
   if (mode != MODE_OFF && time2off > 0 && (goneSeconds / 60) >= time2off) // TIME OFF
@@ -637,6 +710,7 @@ void SLEEPCheck()
     armed = false;
     setTriacPower(0);
     BUZZ(400, 1);
+    lastEncoderPos = 0;
   }
 }
 
@@ -737,13 +811,13 @@ void LED_BLINK(uint8_t color_pin, uint16_t duration)
 // ============================================================================
 void MainScreen()
 {
-  
+
   uint8_t fanPct;
 
   if (FAN_INV)
-    fanPct = (uint8_t)map(fanOutput, FAN_MIN, FAN_MAX, 0, 100);
-  else
     fanPct = (uint8_t)map(fanOutput, FAN_MIN, FAN_MAX, 100, 0);
+  else
+    fanPct = (uint8_t)map(fanOutput, FAN_MIN, FAN_MAX, 0, 100);
 
   uint8_t pwrPct = (uint8_t)Output;
 
@@ -844,6 +918,7 @@ void MainScreen()
     u8g.setCursor(0, 18);
     u8g.print(F("FAN"));
     u8g.setCursor(0, 33);
+
     if (fanPct >= 99)
     {
       u8g.drawButtonUTF8(0, 34, U8G2_BTN_INV, 5, 1, 1, "MAX");
@@ -992,6 +1067,7 @@ void InfoScreen()
     do
     {
       checkTriac();
+      SENSORCheck();
       u8g.setFont(u8g2_font_9x15_tf);
       u8g.setFontPosTop();
       u8g.setCursor(0, 0);
@@ -1220,10 +1296,10 @@ void loop()
     sensorPreviousMillis = now;
     SENSORCheck();
     Thermostat();
-    FanControl();
     SLEEPCheck();
   }
 
+  FanControl();
   handleButton();
   processButton();
   STARTCheck();
