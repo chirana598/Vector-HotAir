@@ -69,6 +69,12 @@ bool FAN_INV = false;
 #define DEBOUNCE_TIME 30
 #define ISR_MAX_DELAY_US 3000UL
 
+#define CAL_N 11
+
+const float CAL_SET[CAL_N]      = {50, 80, 110, 140, 170, 200, 250, 300, 350, 400, 425};
+const float CAL_ACT_LOWFAN[CAL_N] = {48, 70,  90, 108, 125, 145, 173, 204, 232, 267, 297}; // measured near FAN_MIN
+const float CAL_ACT_HIGHFAN[CAL_N] = {53, 75,  98, 120, 140, 164, 199, 232, 268, 302, 324}; // measured at FAN_MAX
+
 // ============================================================================
 //  MODES
 // ============================================================================
@@ -225,6 +231,58 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g(U8G2_R0);
 RotaryEncoder encoder(ENC_DT_PIN, ENC_CLK_PIN, RotaryEncoder::LatchMode::TWO03);
 MAX6675 thermocouple(MAX6675_SCK, MAX6675_CS, MAX6675_MISO);
 PID ctrl(&Input, &Output, &Setpoint, aggKp, aggKi, aggKd, DIRECT);
+
+
+
+static float interpForward(const float *xArr, const float *yArr, uint8_t n, float x)
+{
+  if (x <= xArr[0]) return yArr[0];
+  if (x >= xArr[n - 1]) return yArr[n - 1];
+  for (uint8_t i = 0; i < n - 1; i++)
+  {
+    if (x >= xArr[i] && x <= xArr[i + 1])
+    {
+      float t = (x - xArr[i]) / (xArr[i + 1] - xArr[i]);
+      return yArr[i] + t * (yArr[i + 1] - yArr[i]);
+    }
+  }
+  return yArr[n - 1];
+}
+
+// Inverse interpolation: given a desired y (actual/tip temp), find the x
+// (dial/internal setpoint) that produces it. Requires yArr monotonically
+// increasing, which your data is. Clamps outside the table range.
+static float interpInverse(const float *xArr, const float *yArr, uint8_t n, float yTarget)
+{
+  if (yTarget <= yArr[0]) return xArr[0];
+  if (yTarget >= yArr[n - 1]) return xArr[n - 1];
+  for (uint8_t i = 0; i < n - 1; i++)
+  {
+    if (yTarget >= yArr[i] && yTarget <= yArr[i + 1])
+    {
+      float t = (yTarget - yArr[i]) / (yArr[i + 1] - yArr[i]);
+      return xArr[i] + t * (xArr[i + 1] - xArr[i]);
+    }
+  }
+  return xArr[n - 1];
+}
+
+// --- Main compensation function ---------------------------------------------
+// desiredTip : the temperature you actually want at the nozzle tip
+//              (this is what SetTemp/SleepTemp should now mean to the user)
+// fanPWM     : current fan PWM value (FAN_MIN..FAN_MAX, i.e. fanOutput)
+// returns    : the internal setpoint to feed the PID so the tip reaches
+//              desiredTip at the current fan speed
+float compensateSetpoint(float desiredTip, uint8_t fanPWM)
+{
+  float fanFrac = (float)(fanPWM - FAN_MIN) / (float)(FAN_MAX - FAN_MIN);
+  fanFrac = constrain(fanFrac, 0.0f, 1.0f);
+
+  float xLow  = interpInverse(CAL_SET, CAL_ACT_LOWFAN,  CAL_N, desiredTip);
+  float xHigh = interpInverse(CAL_SET, CAL_ACT_HIGHFAN, CAL_N, desiredTip);
+
+  return xLow + fanFrac * (xHigh - xLow);
+}
 
 // ============================================================================
 //  ISR-SAFE MICROSECOND DELAY  (DWT cycle counter)
@@ -576,7 +634,9 @@ void Thermostat()
     pidActive = true;
   }
 
-  Setpoint = (mode == MODE_SLEEP) ? (double)SleepTemp : (double)SetTemp;
+  float desiredTip = (mode == MODE_SLEEP) ? (float)SleepTemp : (float)SetTemp;
+  Setpoint = (double)compensateSetpoint(desiredTip, fanOutput);
+  
   Input = (double)CurrentTemp;
 
   uint16_t gap = (uint16_t)fabsf(Setpoint - Input);
