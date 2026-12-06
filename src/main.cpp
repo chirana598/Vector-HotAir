@@ -1,8 +1,37 @@
 // ============================================================================
-//  Hot Air Station Controller — STM32F103  v1.2
-//  Handle: 858D/8586 — 700W AC element, 24V DC fan, thermocouple (MCP602)
+//  Hot Air Station Controller — STM32F103 + MAX6675 + 858D   v2.0 (FreeRTOS)
+//
+//  platformio.ini:
+//    lib_deps = stm32duino/STM32duino FreeRTOS
+//               olikraus/U8g2, br3ttb/PID, mathertel/RotaryEncoder,
+//               khoih-prog/FlashStorage_STM32, adafruit/MAX6675 library
+//
+//  TASKS
+//   Control (prio 4)  250 ms frame. ONLY task that touches the MAX6675, the
+//                     PID, the PROTECT relay ON edge and the triac enable.
+//                     Feeds the hardware watchdog (only while Logic is alive).
+//   Logic   (prio 3)  10 ms: buttons, START key, stand reed, sleep/off timers,
+//                     fan (pot + cooldown), cooldown mode, LED, Control watch.
+//                     ONLY task that touches the ADC and the fan PWM.
+//   Buzzer  (prio 3)  plays beeps from a queue (BUZZ() never blocks).
+//   UI      (prio 2)  display, menus, rotary encoder, flash saves.
+//
+//  Triac firing is done by TIM1 compare interrupts started from the zero-cross
+//  ISR (no busy-wait in an ISR, no polling). The ISRs never call FreeRTOS.
+//
+//  TEMPERATURE CHAIN
+//    raw MAX6675  ->  + TC offset (menu)  ->  tcTemp      (sensor side, used
+//                                                          for safety/cooldown)
+//    tcTemp       ->  calibrateTemp()     ->  tipTemp     (shown + controlled)
+//
+//    calibrateTemp(): <= 80 C  -> raw value, untouched
+//                     >  80 C  -> airflow-cooled "real tip" value from the
+//                                 CAL tables, blended by fan speed. Faded in
+//                                 over CAL_BLEND_C so the display never jumps.
 // ============================================================================
 #include <Arduino.h>
+#include <STM32FreeRTOS.h>
+#include <IWatchdog.h>
 #include <U8g2lib.h>
 #include <PID_v1.h>
 #include <RotaryEncoder.h>
@@ -12,7 +41,6 @@
 // ============================================================================
 //  PINS
 // ============================================================================
-
 #define ZC_PIN PA0
 #define REED_PIN PA8
 #define MAX6675_MISO PA6
@@ -26,7 +54,7 @@
 #define ENC_SW_PIN PB4
 
 #define TRIAC_PIN PA1
-#define FAN_PWM_PIN PA7
+#define FAN_PWM_PIN PA7 // TIM3_CH2
 #define PROTECT_PIN PB0
 
 #define LED_R_PIN PB12
@@ -37,61 +65,103 @@
 // ============================================================================
 //  CONSTANTS
 // ============================================================================
-#define VERSION "v0.4"
+#define VERSION "v2.0"
+#define DEG "\xc2\xb0"
 
 #define TEMP_MIN 50
 #define TEMP_MAX 425
 #define TEMP_DEFAULT 235
 #define TEMP_SLEEP 45
 #define TEMP_STEP 5
-#define TEMP_COOL_THRESHOLD 80
+#define TEMP_COOL_THRESHOLD 80 // fan keeps running until the TC is below this
+#define TEMP_COOL_HYST 10
 
-#define TIME2SLEEP 5
-#define TIME2OFF 15
+#define TIME2SLEEP 5 // minutes
+#define TIME2OFF 15  // minutes
 
-#define HALF_CYCLE_US 10000UL
+// ---- RTOS ------------------------------------------------------------------
+#define WATCHDOG_ENABLE 1 // set 0 while debugging over SWD
+#define WATCHDOG_US 2000000UL
+#define STACK_CONTROL 384 // words
+#define STACK_LOGIC 320
+#define STACK_BUZZER 128
+#define STACK_UI 768
+#define PRIO_CONTROL 4
+#define PRIO_LOGIC 3
+#define PRIO_BUZZER 3
+#define PRIO_UI 2
+
+#define FRAME_MS 250
+#define LOGIC_MS 10
+#define DRAW_INTERVAL 100
+#define CONTROL_STALL_MS 1000 // Logic cuts the heater if Control stops
+#define LOGIC_STALL_MS 1000   // Control stops feeding the WDT if Logic stops
+
+// ---- Triac phase control -----------------------------------------------------
+#define TRIAC_TIMER TIM1 // must not be used by tone/servo/PWM in your variant
+#define HALF_CYCLE_US 10000UL // 50 Hz mains
 #define TRIAC_PULSE_US 500
 #define ZC_BLANK_US 500
 
-#define SMOOTHIE 0.02f
-#define SENSOR_INTERVAL 250
-#define DISPLAY_INTERVAL 100
+// ---- Sensor -----------------------------------------------------------------
+#define SMOOTHIE 0.5f // light filter on the raw TC (1.0 = no filtering)
+#define TC_FAULT_COUNT 2
+#define RAW_CUTOFF 600.0f // hard limit on the RAW thermocouple reading
 
-#define FAN_COOL_SPEED 77
+// ---- Fan --------------------------------------------------------------------
 #define FAN_MIN 144
 #define FAN_MAX 255
-
+#define POT_FILTER 0.2f
 bool FAN_INV = false;
 
+// ---- Power -----------------------------------------------------------------
+#define PREHEAT_GAP 100          // C: bigger gap -> limited power
+#define PREHEAT_POWER_LIMIT 50   // %
+#define PROTECT_SETTLE_FRAMES 2  // relay closed this many frames before triac
+
 #define BEEP_ENABLE true
-#define DEFAULT_BUZZ_MS 200
 #define LONG_PRESS_TIME 650
 #define DEBOUNCE_TIME 30
-#define ISR_MAX_DELAY_US 3000UL
+#define STAND_DEBOUNCE 5 // x LOGIC_MS
 
+// ============================================================================
+//  AIRFLOW CALIBRATION
+//  X = what the MAX6675 reads, Y = real temperature at the nozzle.
+//  Below CAL_START_C the raw reading is used as is. Above it the value is
+//  replaced by the table value, interpolated between the low-fan and high-fan
+//  columns according to the fan duty. Above the last point the table is
+//  extrapolated with the slope of the last segment.
+// ============================================================================
+#define CAL_ENABLE true
+#define CAL_START_C 80.0f
+#define CAL_BLEND_C 30.0f // fade-in range above CAL_START_C (0 = hard switch)
 #define CAL_N 11
 
-const float CAL_SET[CAL_N]      = {50, 80, 110, 140, 170, 200, 250, 300, 350, 400, 425};
-const float CAL_ACT_LOWFAN[CAL_N] = {48, 70,  90, 108, 125, 145, 173, 204, 232, 267, 297}; // measured near FAN_MIN
-const float CAL_ACT_HIGHFAN[CAL_N] = {53, 75,  98, 120, 140, 164, 199, 232, 268, 302, 324}; // measured at FAN_MAX
+const float CAL_SET[CAL_N] = {50, 80, 110, 140, 170, 200, 250, 300, 350, 400, 425};
+const float CAL_ACT_LOWFAN[CAL_N] = {48, 70, 90, 108, 125, 145, 173, 204, 232, 267, 297};    // near FAN_MIN
+const float CAL_ACT_HIGHFAN[CAL_N] = {53, 75, 98, 120, 140, 164, 199, 232, 268, 302, 324};   // at FAN_MAX
 
 // ============================================================================
-//  MODES
+//  MODES / FAULTS
+//   OFF = disarmed, SLEEP = heater off (stand/timer), RUN/HOLD = heating,
+//   COOLDOWN = heater off, fan at max until the nozzle is cold
 // ============================================================================
-
 #define MODE_OFF 0
 #define MODE_SLEEP 1
 #define MODE_RUN 2
 #define MODE_HOLD 3
 #define MODE_COOLDOWN 4
 
-// ============================================================================
-//  SETTINGS STRUCT
-// ============================================================================
+#define FAULT_NONE 0
+#define FAULT_OVERTEMP 1
+#define FAULT_SENSOR 2
 
+// ============================================================================
+//  DATA STRUCTURES
+// ============================================================================
 const uint32_t EEPROM_IDENT = 0xDEAD8588;
 
-struct Settings
+struct Settings // layout unchanged -> saved settings are kept
 {
   uint32_t signature;
   uint16_t DefaultTemp;
@@ -99,52 +169,47 @@ struct Settings
   uint8_t time2sleep;
   uint8_t time2off;
   bool beepEnable;
-  float tempOffset; // runtime-adjustable TC offset 0–100 °C
+  float tempOffset;
+};
+Settings settings;
+
+struct Telemetry
+{
+  float raw;   // filtered raw MAX6675
+  float tc;    // raw + offset
+  float tip;   // calibrated (shown / controlled)
+  bool tcOK;
+  uint8_t pct; // phase-angle power
 };
 
-Settings settings;
+struct BuzzCmd
+{
+  uint16_t ms;
+  uint8_t count;
+};
 
 // ============================================================================
 //  FORWARD DECLARATIONS
 // ============================================================================
-
-/*
-void enableDWT();
-void rotaryISR();
-void zeroCrossISR();
-void checkTriac();
-
-int getRotary();
-void handleButton();
-
-void STARTCheck();
-void ROTARYCheck();
-void SENSORCheck();
-void Thermostat();
-void FanControl();
-void SLEEPCheck();
-void LED_Handler();
-
-void loadSettings();
-
-void Protect();
-void MainScreen();
-
-void TempScreen();
-void TimerScreen();
-void InfoScreen();
-*/
-
-void BUZZ(long duration = DEFAULT_BUZZ_MS, int buzzcount = 1);
+void BUZZ(long duration = 200, int buzzcount = 1);
+void setMode(uint8_t m);
+void heaterCut();
+void menuEnter();
+void menuExit();
+void buttonFlush();
+void saveSettings();
 void SetupScreen();
-void setTriacPower(uint8_t pct);
-void setRotary(float rmin, float rmax, float rstep, float rvalue);
 void MessageScreen(const char *Items[], uint8_t n);
 uint8_t MenuScreen(const char *Items[], uint8_t n, uint8_t selected);
 float InputScreen(const char *Items[], bool isfloat = false);
-void processButton();
-void saveSettings();
-void LED_BLINK(uint8_t color_pin, uint16_t duration);
+
+// ============================================================================
+//  HARDWARE OBJECTS
+// ============================================================================
+U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g(U8G2_R0);
+RotaryEncoder encoder(ENC_DT_PIN, ENC_CLK_PIN, RotaryEncoder::LatchMode::TWO03);
+MAX6675 thermocouple(MAX6675_SCK, MAX6675_CS, MAX6675_MISO);
+HardwareTimer *triacTimer = nullptr;
 
 // ============================================================================
 //  MENU STRINGS
@@ -159,245 +224,340 @@ const char *OffsetItems[] = {"TC Offset", "deg C"};
 const char *SleepTimerItems[] = {"Sleep Timer", "Minutes"};
 const char *OffTimerItems[] = {"Off Timer", "Minutes"};
 const char *OverTEMPmessage[] = {"OVER TEMP", "CHECK SENSOR"};
+const char *SensorMessage[] = {"SENSOR FAULT", "CHECK TC WIRE"};
 const char *InternalError[] = {"INTERNAL ERROR", "CHECK MCU"};
+const char *WdtMessage[] = {"WDT RESET!", "Task hung,", "heater cut."};
 
 // ============================================================================
-//  GLOBAL STATE
+//  SHARED STATE
 // ============================================================================
+volatile uint8_t mode = MODE_OFF; // written via setMode()/modeCAS() only
 
-bool armed = false;
-bool staticsafetycheck = false;
-bool dynamicsfetycheck = false;
-bool standSleep = false;
-bool tempInit = false;
-bool beepEnable = BEEP_ENABLE;
-bool pidActive = false;
-bool shortPress = false;
-bool longPress = false;
-bool onStand;
-
-float SmoothedTEMP = 0;
-float CurrentTemp = 0;
-float TempOffset;
-
-double Input = 0, Output = 0, Setpoint = 0;
-
-double aggKp = 20, aggKi = 0.8, aggKd = 12;
-double consKp = 8, consKi = 0.2, consKd = 15;
-
-uint16_t SetTemp = TEMP_DEFAULT;
+// settings (UI writes, others read)
+volatile uint16_t SetTemp = TEMP_DEFAULT;
+volatile float TempOffset = 0;
 uint16_t DefaultTemp = TEMP_DEFAULT;
-uint16_t SleepTemp = TEMP_SLEEP;
-float rotaryMin, rotaryMax, rotaryStep, rotaryOffset, rotaryBaseValue;
-
-uint8_t mode = MODE_OFF;
-
+uint16_t SleepTemp = TEMP_SLEEP; // kept in settings; heater is off in SLEEP
 uint8_t time2sleep = TIME2SLEEP;
 uint8_t time2off = TIME2OFF;
-uint8_t fanOutput;
-uint16_t goneSeconds = 0;
+bool beepEnable = BEEP_ENABLE;
 
-int8_t lastEncoderPos = 0;
-uint32_t riseCheckStart = 0;
-float riseCheckBaseTemp = 0;
-bool riseCheckActive = false;
+// measured temperatures (written by Control)
+volatile float tcTemp = 0;  // raw + offset
+volatile float tipTemp = 0; // calibrated
+volatile bool tcValid = false;
+volatile uint8_t outputPct = 0;
 
-uint32_t sleepmillis = 0;
-uint32_t sensorPreviousMillis = 0;
-uint32_t displayPreviousMillis = 0;
+// Logic-owned
+volatile bool onStand = false;
+volatile bool standSleep = false;
+volatile uint8_t fanDrive = 0; // logical fan duty, 0 = stopped
+volatile uint32_t sleepmillis = 0;
+volatile uint32_t idleSeconds = 0;
+volatile bool userActivity = false;
+volatile bool coolLatch = false; // sensor fault while hot: keep fan on
 
-uint32_t LEDpreviousMillis = 0;
-uint32_t btnPressTime = 0;
-uint32_t firingDelayUS = HALF_CYCLE_US;
+// inter-task flags
+volatile uint8_t menuDepth = 0; // >0: triac forbidden (menus/messages)
+volatile uint8_t faultPending = FAULT_NONE;
+volatile bool setupRequested = false;
+volatile bool uiOwnsButton = false;
+volatile bool safetyOK = false;
+volatile uint8_t protectFrames = 0;
+volatile uint32_t controlBeat = 0;
+volatile uint32_t logicBeat = 0;
+bool wdtResetFlag = false;
 
-volatile uint32_t zcTime = 0;
-volatile bool zcFired = false;
+// triac
+volatile uint32_t firingDelayUS = HALF_CYCLE_US;
 volatile bool triacArmed = false;
+volatile bool zcFired = true;
 
+// Control private
+float SmoothedTEMP = 0;
+bool tempInit = false;
+uint8_t tcFaultCount = 0;
+bool pidActive = false;
+double Input = 0, Output = 0, Setpoint = 0;
+double aggKp = 20, aggKi = 0.8, aggKd = 12;
+double consKp = 8, consKi = 0.2, consKd = 15;
+PID ctrl(&Input, &Output, &Setpoint, aggKp, aggKi, aggKd, DIRECT);
+
+Telemetry tele = {0, 0, 0, false, 0};
+
+// Logic private
+uint8_t coolReturn = MODE_OFF;
+
+TaskHandle_t controlTaskHandle = NULL;
+QueueHandle_t buzzerQueue = NULL;
+
+// ============================================================================
+//  SMALL HELPERS
+// ============================================================================
+static inline TickType_t tms(uint32_t ms)
+{
+  TickType_t t = pdMS_TO_TICKS(ms);
+  return t ? t : 1;
+}
+
+static inline bool activeMode(uint8_t m) { return m == MODE_RUN || m == MODE_HOLD; }
+
+static inline void wdtFeed()
+{
+#if WATCHDOG_ENABLE
+  IWatchdog.reload();
+#endif
+}
+
+Telemetry teleGet()
+{
+  Telemetry t;
+  taskENTER_CRITICAL();
+  t = tele;
+  taskEXIT_CRITICAL();
+  return t;
+}
+
+bool takeEvent(volatile bool &flag)
+{
+  bool v;
+  taskENTER_CRITICAL();
+  v = flag;
+  flag = false;
+  taskEXIT_CRITICAL();
+  return v;
+}
+
+void fatalHalt()
+{
+  digitalWrite(TRIAC_PIN, LOW);
+  digitalWrite(PROTECT_PIN, LOW);
+  for (;;)
+  {
+    for (volatile uint32_t i = 0; i < 300000; i++)
+    {
+    }
+  }
+}
+
+extern "C" void vApplicationStackOverflowHook(TaskHandle_t, char *)
+{
+  fatalHalt();
+}
+
+// ============================================================================
+//  AIRFLOW CALIBRATION
+// ============================================================================
+// Linear interpolation, extrapolating with the end segments' slope
+static float interpLinear(const float *x, const float *y, uint8_t n, float v)
+{
+  uint8_t i = 0;
+  while (i < n - 2 && v > x[i + 1])
+    i++;
+  float t = (v - x[i]) / (x[i + 1] - x[i]);
+  return y[i] + t * (y[i + 1] - y[i]);
+}
+
+// tc  : what the thermocouple sees (raw + offset)
+// fan : logical fan duty currently applied (0 = stopped)
+// returns the temperature to display and to control
+float calibrateTemp(float tc, uint8_t fan)
+{
+#if !CAL_ENABLE
+  return tc;
+#endif
+  if (tc <= CAL_START_C)
+    return tc; // below 80 C: raw MAX6675
+  if (fan < FAN_MIN)
+    return tc; // no airflow -> nothing cools the sensor
+
+  float f = (float)((int)fan - FAN_MIN) / (float)(FAN_MAX - FAN_MIN);
+  f = constrain(f, 0.0f, 1.0f);
+
+  float lo = interpLinear(CAL_SET, CAL_ACT_LOWFAN, CAL_N, tc);
+  float hi = interpLinear(CAL_SET, CAL_ACT_HIGHFAN, CAL_N, tc);
+  float act = lo + f * (hi - lo);
+
+  float w = 1.0f;
+  if (CAL_BLEND_C > 0.0f)
+    w = constrain((tc - CAL_START_C) / CAL_BLEND_C, 0.0f, 1.0f);
+
+  return tc + w * (act - tc);
+}
+
+// ============================================================================
+//  TRIAC  (zero-cross ISR starts a delay, compare interrupts fire the gate)
+//  No FreeRTOS calls in any of these.
+// ============================================================================
+void triacFireCb() // TIM compare 1: gate ON, once per zero-cross
+{
+  if (triacArmed && !zcFired)
+  {
+    zcFired = true;
+    digitalWrite(TRIAC_PIN, HIGH);
+  }
+}
+
+void triacEndCb() // TIM compare 2: gate OFF (always safe)
+{
+  digitalWrite(TRIAC_PIN, LOW);
+}
+
+void zeroCrossISR()
+{
+  if (!triacArmed)
+    return;
+  zcFired = false;
+  triacTimer->setCount(0);
+  triacTimer->setCaptureCompare(1, firingDelayUS, TICK_COMPARE_FORMAT);
+  triacTimer->setCaptureCompare(2, firingDelayUS + TRIAC_PULSE_US, TICK_COMPARE_FORMAT);
+}
+
+void triacOff()
+{
+  triacArmed = false;
+  digitalWrite(TRIAC_PIN, LOW);
+  outputPct = 0;
+}
+
+void setTriacPower(uint8_t pct) // Control task only
+{
+  if (pct == 0)
+  {
+    triacOff();
+    return;
+  }
+  if (pct > 100)
+    pct = 100;
+  uint32_t range = HALF_CYCLE_US - ZC_BLANK_US - TRIAC_PULSE_US;
+  firingDelayUS = ZC_BLANK_US + ((100 - pct) * range / 100);
+  triacArmed = true;
+  outputPct = pct;
+}
+
+// ============================================================================
+//  HEATER SAFETY
+// ============================================================================
+// Callable from ANY task: triac and relay off right now
+void heaterCut()
+{
+  triacArmed = false;
+  digitalWrite(TRIAC_PIN, LOW);
+  digitalWrite(PROTECT_PIN, LOW);
+  protectFrames = 0;
+  outputPct = 0;
+}
+
+// Relay may be closed
+bool protectPermitted()
+{
+  return safetyOK && faultPending == FAULT_NONE && activeMode(mode);
+}
+
+// Triac may fire
+bool heaterPermitted()
+{
+  return protectPermitted() && menuDepth == 0 && tcValid &&
+         fanDrive >= FAN_MIN && !onStand;
+}
+
+// ============================================================================
+//  MODE HANDLING
+// ============================================================================
+void setMode(uint8_t m)
+{
+  bool changed = false;
+  taskENTER_CRITICAL();
+  if (mode != m)
+  {
+    mode = m;
+    changed = true;
+  }
+  taskEXIT_CRITICAL();
+  if (!changed)
+    return;
+
+  if (!activeMode(m))
+    heaterCut();
+  if (m == MODE_RUN)
+  {
+    sleepmillis = millis();
+    userActivity = true;
+  }
+}
+
+// Atomic conditional change (RUN <-> HOLD done by Control)
+bool modeCAS(uint8_t from, uint8_t to)
+{
+  bool ok = false;
+  taskENTER_CRITICAL();
+  if (mode == from)
+  {
+    mode = to;
+    ok = true;
+  }
+  taskEXIT_CRITICAL();
+  return ok;
+}
+
+void raiseFault(uint8_t f)
+{
+  heaterCut();
+  coolLatch = true; // temperature unknown/too high: keep the fan on
+  setMode(MODE_OFF);
+  faultPending = f;
+}
+
+// ============================================================================
+//  MENU / BUTTON OWNERSHIP
+// ============================================================================
+void menuEnter()
+{
+  taskENTER_CRITICAL();
+  menuDepth++;
+  taskEXIT_CRITICAL();
+  triacArmed = false; // triac off at once; relay stays as is
+  digitalWrite(TRIAC_PIN, LOW);
+  outputPct = 0;
+}
+
+void menuExit()
+{
+  taskENTER_CRITICAL();
+  if (menuDepth)
+    menuDepth--;
+  taskEXIT_CRITICAL();
+}
+
+// ============================================================================
+//  BUTTON  (Logic task owns the state machine)
+// ============================================================================
 enum BtnState
 {
   BTN_IDLE,
   BTN_PRESSED,
   BTN_HELD
 };
+volatile BtnState btnState = BTN_IDLE;
+uint32_t btnPressTime = 0;
+volatile bool shortPress = false;
+volatile bool longPress = false;
 
-BtnState btnState = BTN_IDLE;
-
-// ============================================================================
-//  PERIPHERALS
-// ============================================================================
-
-U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g(U8G2_R0);
-RotaryEncoder encoder(ENC_DT_PIN, ENC_CLK_PIN, RotaryEncoder::LatchMode::TWO03);
-MAX6675 thermocouple(MAX6675_SCK, MAX6675_CS, MAX6675_MISO);
-PID ctrl(&Input, &Output, &Setpoint, aggKp, aggKi, aggKd, DIRECT);
-
-
-
-static float interpForward(const float *xArr, const float *yArr, uint8_t n, float x)
+void buttonFlush()
 {
-  if (x <= xArr[0]) return yArr[0];
-  if (x >= xArr[n - 1]) return yArr[n - 1];
-  for (uint8_t i = 0; i < n - 1; i++)
-  {
-    if (x >= xArr[i] && x <= xArr[i + 1])
-    {
-      float t = (x - xArr[i]) / (xArr[i + 1] - xArr[i]);
-      return yArr[i] + t * (yArr[i + 1] - yArr[i]);
-    }
-  }
-  return yArr[n - 1];
+  taskENTER_CRITICAL();
+  btnState = BTN_HELD;
+  shortPress = false;
+  longPress = false;
+  taskEXIT_CRITICAL();
 }
-
-// Inverse interpolation: given a desired y (actual/tip temp), find the x
-// (dial/internal setpoint) that produces it. Requires yArr monotonically
-// increasing, which your data is. Clamps outside the table range.
-static float interpInverse(const float *xArr, const float *yArr, uint8_t n, float yTarget)
-{
-  if (yTarget <= yArr[0]) return xArr[0];
-  if (yTarget >= yArr[n - 1]) return xArr[n - 1];
-  for (uint8_t i = 0; i < n - 1; i++)
-  {
-    if (yTarget >= yArr[i] && yTarget <= yArr[i + 1])
-    {
-      float t = (yTarget - yArr[i]) / (yArr[i + 1] - yArr[i]);
-      return xArr[i] + t * (xArr[i + 1] - xArr[i]);
-    }
-  }
-  return xArr[n - 1];
-}
-
-// --- Main compensation function ---------------------------------------------
-// desiredTip : the temperature you actually want at the nozzle tip
-//              (this is what SetTemp/SleepTemp should now mean to the user)
-// fanPWM     : current fan PWM value (FAN_MIN..FAN_MAX, i.e. fanOutput)
-// returns    : the internal setpoint to feed the PID so the tip reaches
-//              desiredTip at the current fan speed
-float compensateSetpoint(float desiredTip, uint8_t fanPWM)
-{
-  float fanFrac = (float)(fanPWM - FAN_MIN) / (float)(FAN_MAX - FAN_MIN);
-  fanFrac = constrain(fanFrac, 0.0f, 1.0f);
-
-  float xLow  = interpInverse(CAL_SET, CAL_ACT_LOWFAN,  CAL_N, desiredTip);
-  float xHigh = interpInverse(CAL_SET, CAL_ACT_HIGHFAN, CAL_N, desiredTip);
-
-  return xLow + fanFrac * (xHigh - xLow);
-}
-
-// ============================================================================
-//  ISR-SAFE MICROSECOND DELAY  (DWT cycle counter)
-// ============================================================================
-void enableDWT()
-{
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-  DWT->CYCCNT = 0;
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-}
-
-static inline void delayMicrosISR(uint32_t us)
-{
-  uint32_t start = DWT->CYCCNT;
-  uint32_t ticks = us * (SystemCoreClock / 1000000UL);
-  while ((DWT->CYCCNT - start) < ticks)
-    ;
-}
-
-// ============================================================================
-//  PHASE ANGLE CONTROL
-// ============================================================================
-
-void zeroCrossISR()
-{
-  zcTime = micros();
-  zcFired = false;
-  if (!triacArmed)
-    return;
-  if (firingDelayUS <= ISR_MAX_DELAY_US)
-  {
-    delayMicrosISR(firingDelayUS);
-    digitalWrite(TRIAC_PIN, HIGH);
-    delayMicrosISR(TRIAC_PULSE_US);
-    digitalWrite(TRIAC_PIN, LOW);
-    zcFired = true;
-  }
-}
-
-void checkTriac()
-{
-  if (!triacArmed || zcFired)
-    return;
-  uint32_t elapsed = micros() - zcTime;
-  if (elapsed > HALF_CYCLE_US)
-  {
-    zcFired = true;
-    return;
-  }
-  if (elapsed >= firingDelayUS)
-  {
-    zcFired = true;
-    digitalWrite(TRIAC_PIN, HIGH);
-    delayMicroseconds(TRIAC_PULSE_US);
-    digitalWrite(TRIAC_PIN, LOW);
-  }
-}
-
-void setTriacPower(uint8_t pct)
-{
-  pct = constrain(pct, 0, 100);
-  if (pct == 0)
-  {
-    triacArmed = false;
-    digitalWrite(TRIAC_PIN, LOW);
-    return;
-  }
-  uint32_t range = HALF_CYCLE_US - ZC_BLANK_US - TRIAC_PULSE_US;
-  firingDelayUS = ZC_BLANK_US + ((100 - pct) * range / 100);
-  triacArmed = true;
-}
-
-// ============================================================================
-//  ROTARY ENCODER
-// ============================================================================
-
-void rotaryISR() { encoder.tick(); }
-
-void setRotary(float rmin, float rmax, float rstep, float rvalue)
-{
-  rotaryMin = rmin;
-  rotaryMax = rmax;
-  rotaryStep = rstep;
-  rotaryBaseValue = rvalue;
-  rotaryOffset = encoder.getPosition();
-}
-
-float getRotary()
-{
-  int16_t delta = (int16_t)(encoder.getPosition() - rotaryOffset);
-  float value = rotaryBaseValue + delta * rotaryStep;
-  if (value < rotaryMin)
-  {
-    value = rotaryMin;
-    rotaryOffset = encoder.getPosition();
-    rotaryBaseValue = rotaryMin;
-  }
-  if (value > rotaryMax)
-  {
-    value = rotaryMax;
-    rotaryOffset = encoder.getPosition();
-    rotaryBaseValue = rotaryMax;
-  }
-  return value;
-}
-
-// ============================================================================
-//  BUTTON
-// ============================================================================
 
 void handleButton()
 {
   static uint32_t lastDebounce = 0;
   bool pressed = !digitalRead(ENC_SW_PIN);
   uint32_t now = millis();
+
   switch (btnState)
   {
   case BTN_IDLE:
@@ -431,31 +591,28 @@ void handleButton()
   }
 }
 
-void processButton()
+void processButton() // only when no menu is active
 {
-  if (shortPress)
+  if (takeEvent(shortPress))
   {
-    shortPress = false;
-    if (armed && (mode == MODE_OFF || mode == MODE_SLEEP))
+    userActivity = true;
+    if (mode == MODE_SLEEP && !onStand) // wake from sleep; OFF needs START
     {
-      mode = MODE_RUN;
-      sleepmillis = millis();
-      if (beepEnable)
-        BUZZ(40, 1);
+      standSleep = false;
+      setMode(MODE_RUN);
+      BUZZ(40, 1);
     }
   }
-  if (longPress)
+
+  if (takeEvent(longPress))
   {
-    longPress = false;
-    if (beepEnable)
-      BUZZ(120, 2);
-    SetupScreen();
+    BUZZ(120, 2);
+    menuEnter(); // released by SetupScreen() on exit
+    setupRequested = true;
   }
 }
 
-// ============================================================================
-//  START KEY
-// ============================================================================
+// START key: toggles arm / disarm
 void STARTCheck()
 {
   static bool lastState = HIGH;
@@ -469,162 +626,140 @@ void STARTCheck()
     lastState = state;
     if (state == LOW)
     {
-      armed = !armed;
-
-      if (!armed)
+      standSleep = false;
+      if (activeMode(mode)) // disarm is always allowed
       {
-        mode = MODE_OFF;
-        setTriacPower(0);
+        setMode(MODE_OFF);
+        BUZZ(200, 1);
       }
-      else
+      else if (menuDepth == 0) // arm
       {
-        mode = MODE_RUN;
-        sleepmillis = millis();
+        setMode(MODE_RUN);
+        BUZZ(80, 2);
       }
-
-      BUZZ(armed ? 80 : 200, armed ? 2 : 1);
     }
   }
 }
 
-// ============================================================================
-//  PROTECT
-// ============================================================================
-void Protect()
+void StandCheck()
 {
-
-  if (armed && staticsafetycheck == true && dynamicsfetycheck == true)
+  static uint8_t cnt = 0;
+  bool raw = !digitalRead(REED_PIN);
+  if (raw != onStand)
   {
-    digitalWrite(PROTECT_PIN, HIGH);
+    if (++cnt >= STAND_DEBOUNCE)
+    {
+      onStand = raw;
+      cnt = 0;
+    }
   }
   else
-  {
-    digitalWrite(PROTECT_PIN, LOW);
-    armed = false;
-  }
-
-  return;
-
-   if (!armed || mode == MODE_OFF) 
-  {
-    riseCheckActive = false;
-    return;
-  }
-
-  if (!riseCheckActive && (uint8_t)Output > 0)  // Power just applied
-  {
-    riseCheckActive = true;
-    riseCheckStart = millis();
-    riseCheckBaseTemp = CurrentTemp;
-    return;
-  }
-
-  if (riseCheckActive && (millis() - riseCheckStart) >= 10000UL)  // 10s window
-  {
-    if (CurrentTemp - riseCheckBaseTemp < 5.0f)  // Less than 5C rise
-    {
-      armed = false;
-      mode = MODE_OFF;
-      setTriacPower(0);
-      const char *NoRise[] = {"HEATER FAULT", "CHECK ELEMENT"};
-      MessageScreen(NoRise, 2);
-    }
-    riseCheckActive = false;  // Reset — only check once per arming
-  }
+    cnt = 0;
 }
 
 // ============================================================================
-//  BUZZER
+//  BUZZER  (queue + task, never blocks the caller)
 // ============================================================================
 void BUZZ(long duration, int buzzcount)
 {
-  if (!beepEnable)
+  if (!beepEnable || !buzzerQueue)
     return;
-  int i = 0;
-  bool run = true;
-  unsigned long prev = millis() - (unsigned long)duration;
-  while (run)
+  BuzzCmd c;
+  c.ms = (uint16_t)duration;
+  c.count = (uint8_t)buzzcount;
+  xQueueSend(buzzerQueue, &c, 0);
+}
+
+void BuzzerTask(void *)
+{
+  BuzzCmd c;
+  for (;;)
   {
-    unsigned long now = millis();
-    if (now - prev >= (unsigned long)duration)
+    if (xQueueReceive(buzzerQueue, &c, portMAX_DELAY) == pdTRUE)
     {
-      digitalWrite(BUZZ_PIN, !digitalRead(BUZZ_PIN));
-      prev = now;
-      if (digitalRead(BUZZ_PIN) == HIGH)
-        i++;
+      for (uint8_t i = 0; i < c.count; i++)
+      {
+        digitalWrite(BUZZ_PIN, HIGH);
+        vTaskDelay(tms(c.ms));
+        digitalWrite(BUZZ_PIN, LOW);
+        if (i + 1 < c.count)
+          vTaskDelay(tms(c.ms));
+      }
     }
-    if (i == buzzcount && digitalRead(BUZZ_PIN) == LOW)
-      run = false;
   }
-  digitalWrite(BUZZ_PIN, LOW);
 }
 
 // ============================================================================
-//  SENSOR READ
+//  CONTROL TASK: sensor + thermostat
 // ============================================================================
-
 void SENSORCheck()
 {
-  float rawTemp = thermocouple.readCelsius();
+  float raw = thermocouple.readCelsius(); // NAN when the thermocouple is open
+  bool valid = !isnan(raw) && raw >= 0.0f && raw <= 1023.75f;
 
-  onStand = !digitalRead(REED_PIN);
-
-  SmoothedTEMP = rawTemp;
-
-  CurrentTemp = rawTemp + (float)TempOffset;
-
-  if (isnan(rawTemp)) // open thermocouple / wiring fault
+  if (!valid)
   {
-    if (armed)
+    if (tcFaultCount < 255)
+      tcFaultCount++;
+    if (tcFaultCount >= TC_FAULT_COUNT)
     {
-      armed = false;
-      mode = MODE_OFF;
-      setTriacPower(0);
-      MessageScreen(OverTEMPmessage, 2);
+      tcValid = false;
+      tempInit = false;
+      if (activeMode(mode))
+        raiseFault(FAULT_SENSOR);
     }
-    return;
+    return; // never let NAN into the filter
   }
 
-  if (CurrentTemp > (TEMP_MAX + 20) && armed)
+  tcFaultCount = 0;
+  tcValid = true;
+
+  if (!tempInit)
   {
-    armed = false;
-    mode = MODE_OFF;
-    setTriacPower(0);
-    MessageScreen(OverTEMPmessage, 2);
+    SmoothedTEMP = raw;
+    tempInit = true;
   }
+  else
+    SmoothedTEMP += SMOOTHIE * (raw - SmoothedTEMP);
 
-  /*
+  float tc = SmoothedTEMP + TempOffset;
+  tcTemp = tc;
+  tipTemp = calibrateTemp(tc, fanDrive);
 
-
-    if (!tempInit)
-    {
-      SmoothedTEMP = rawTemp;
-      tempInit = true;
-    }
-    else
-    {
-      SmoothedTEMP += SMOOTHIE * (rawTemp - SmoothedTEMP);
-    }
-
-    CurrentTemp = SmoothedTEMP + (float)TempOffset;
-
-      */
+  // protection on BOTH the raw and the calibrated value
+  if (activeMode(mode) && (tc > RAW_CUTOFF || tipTemp > TEMP_MAX + 20))
+    raiseFault(FAULT_OVERTEMP);
 }
 
-// ============================================================================
-//  THERMOSTAT
-// ============================================================================
+void stopHeating()
+{
+  Output = 0;
+  triacOff();
+  if (pidActive)
+  {
+    ctrl.SetMode(MANUAL);
+    pidActive = false;
+  }
+}
+
 void Thermostat()
 {
-  if (!armed || mode == MODE_OFF)
+  // relay: HIGH is written here and nowhere else
+  bool prot = protectPermitted();
+  digitalWrite(PROTECT_PIN, prot ? HIGH : LOW);
+  if (prot)
   {
-    setTriacPower(0);
-    if (pidActive)
-    {
-      ctrl.SetMode(MANUAL);
-      pidActive = false;
-      Output = 0;
-    }
+    if (!protectPermitted()) // closes the race with a cut that arrived just now
+      heaterCut();
+    else if (protectFrames < 255)
+      protectFrames++;
+  }
+  else
+    protectFrames = 0;
+
+  if (!heaterPermitted() || protectFrames < PROTECT_SETTLE_FRAMES)
+  {
+    stopHeating();
     return;
   }
 
@@ -634,282 +769,347 @@ void Thermostat()
     pidActive = true;
   }
 
-  float desiredTip = (mode == MODE_SLEEP) ? (float)SleepTemp : (float)SetTemp;
-  Setpoint = (double)compensateSetpoint(desiredTip, fanOutput);
-  
-  Input = (double)CurrentTemp;
+  Setpoint = (SetTemp > TEMP_MAX) ? TEMP_MAX : SetTemp; // desired tip temp
+  Input = tipTemp;                                      // calibrated tip temp
 
-  uint16_t gap = (uint16_t)fabsf(Setpoint - Input);
-  ctrl.SetTunings(
-      (gap < 25) ? consKp : aggKp,
-      (gap < 25) ? consKi : aggKi,
-      (gap < 25) ? consKd : aggKd);
+  float gap = fabsf((float)(Setpoint - Input));
+  bool nearTarget = gap < 25;
+  ctrl.SetTunings(nearTarget ? consKp : aggKp,
+                  nearTarget ? consKi : aggKi,
+                  nearTarget ? consKd : aggKd);
+
+  double cap = 100.0;
+  if ((Setpoint - Input) > PREHEAT_GAP)
+    cap = PREHEAT_POWER_LIMIT;
+  ctrl.SetOutputLimits(0, cap); // also anti-windup
+
   ctrl.Compute();
 
-  uint8_t powerLimit = 100; // Default: no limit
+  if (gap <= 3)
+    modeCAS(MODE_RUN, MODE_HOLD);
+  else if (gap >= 6)
+    modeCAS(MODE_HOLD, MODE_RUN);
 
-  if (!tempInit || (SetTemp - CurrentTemp) > 100)
+  if (isnan(Output) || Output < 0)
+    Output = 0;
+  if (Output > cap)
+    Output = cap;
+
+  setTriacPower((uint8_t)(Output + 0.5));
+  if (!heaterPermitted()) // cut that arrived while we were computing
+    triacOff();
+}
+
+void publishTelemetry()
+{
+  Telemetry t;
+  t.raw = SmoothedTEMP;
+  t.tc = tcTemp;
+  t.tip = tipTemp;
+  t.tcOK = tcValid;
+  t.pct = outputPct;
+  taskENTER_CRITICAL();
+  tele = t;
+  taskEXIT_CRITICAL();
+}
+
+void ControlTask(void *)
+{
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;)
   {
-    powerLimit = 50; // Cap at 50% if startup or large gap
+    controlBeat = millis();
+    // feed the watchdog only while the Logic task is alive too
+    if ((uint32_t)(millis() - logicBeat) < LOGIC_STALL_MS)
+      wdtFeed();
+
+    SENSORCheck();
+    Thermostat();
+    publishTelemetry();
+
+    vTaskDelayUntil(&lastWake, tms(FRAME_MS));
   }
-
-  Output = min(Output, (double)powerLimit);
-
-  if (mode == MODE_RUN && gap <= 3)
-    mode = MODE_HOLD;
-  else if (mode == MODE_HOLD && gap >= 6)
-    mode = MODE_RUN;
-
-  setTriacPower((uint8_t)Output);
 }
 
 // ============================================================================
-//  FAN CONTROL        min 90 max 255
+//  LOGIC TASK
 // ============================================================================
+// Is the nozzle hot enough that the fan must keep running?
+bool needCool()
+{
+  static bool hot = false;
+
+  if (coolLatch)
+  {
+    if (tcValid && tcTemp < TEMP_COOL_THRESHOLD - TEMP_COOL_HYST)
+      coolLatch = false;
+    else
+      return true;
+  }
+  if (!tcValid)
+    return false;
+
+  float t = tcTemp; // conservative: sensor side, not the calibrated value
+  if (hot)
+    hot = t > (TEMP_COOL_THRESHOLD - TEMP_COOL_HYST);
+  else
+    hot = t > TEMP_COOL_THRESHOLD;
+  return hot;
+}
+
+void CoolCheck()
+{
+  uint8_t m = mode;
+  bool hot = needCool();
+  if (hot && (m == MODE_OFF || m == MODE_SLEEP))
+  {
+    coolReturn = m;
+    setMode(MODE_COOLDOWN);
+  }
+  else if (!hot && m == MODE_COOLDOWN)
+    setMode(coolReturn);
+}
 
 void FanControl()
 {
-
-  uint8_t potPWM = (uint8_t)(analogRead(FAN_POT_PIN) * 255UL / 4096);
-
-  potPWM = map(potPWM, 0, 255, FAN_MIN, FAN_MAX);
-
-  if (mode == MODE_COOLDOWN)
-  {
-    potPWM = FAN_MAX;
-    if (CurrentTemp - TEMP_COOL_THRESHOLD < 100)
-      mode = MODE_SLEEP;
-  }
-
-  if (!armed || mode == MODE_OFF || mode == MODE_SLEEP || onStand)
-  {
-    if (CurrentTemp - TEMP_COOL_THRESHOLD > 100)
-    {
-      mode = MODE_COOLDOWN;
-      return;
-    }
-    fanOutput = (CurrentTemp > TEMP_COOL_THRESHOLD) ? FAN_COOL_SPEED : FAN_MIN;
-    analogWrite(FAN_PWM_PIN, (FAN_INV) ? 255 : 0); // FAN OFF
-    return;
-  }
+  static float pot = -1;
+  uint16_t a = analogRead(FAN_POT_PIN);
+  if (pot < 0)
+    pot = a;
   else
-  {
-    fanOutput = potPWM;
-    if (fanOutput >= 254)
-    {
-      analogWrite(FAN_PWM_PIN, 255);
-      return;
-    }
-    if (fanOutput <= FAN_MIN && mode == MODE_SLEEP)
-    {
-      analogWrite(FAN_PWM_PIN, 0);
-      return;
-    }
-    analogWrite(FAN_PWM_PIN, (FAN_INV) ? 255 - fanOutput : fanOutput);
-  }
+    pot += POT_FILTER * (a - pot);
+
+  uint8_t potPWM = (uint8_t)map((long)pot, 0, 4095, FAN_MIN, FAN_MAX);
+  uint8_t m = mode;
+
+  uint8_t drive = 0;
+  if (activeMode(m) && !onStand)
+    drive = potPWM;
+  else if (needCool())
+    drive = FAN_MAX;
+
+  fanDrive = drive;
+  uint8_t out = (drive == 0) ? 0 : drive;
+  analogWrite(FAN_PWM_PIN, FAN_INV ? 255 - out : out);
 }
 
-// ============================================================================
-//  SLEEP CHECK
-// ============================================================================
-
-//  Now:  stand → sleep sets standSleep=true  → auto-wakes when lifted
-//        timer → sleep sets standSleep=false → stays asleep until manual input
-void SLEEPCheck()
+void SLEEPCheck() // only when no menu is active
 {
+  uint8_t m = mode;
 
-  if (mode == MODE_SLEEP && standSleep && !onStand) // STAND WAKE
+  if (userActivity)
   {
-    mode = MODE_RUN;
-    armed = true;
-    standSleep = false;
+    userActivity = false;
     sleepmillis = millis();
+  }
+  idleSeconds = (millis() - sleepmillis) / 1000UL;
+  uint32_t idleMin = idleSeconds / 60UL;
+
+  // lifted from the stand -> wake
+  if (standSleep && !onStand && (m == MODE_SLEEP || m == MODE_COOLDOWN))
+  {
+    standSleep = false;
+    setMode(MODE_RUN);
     BUZZ(100, 1);
     return;
   }
 
-  if (!armed)
-    return;
-
-  if (onStand)
+  if (activeMode(m) && onStand)
   {
-    if (mode == MODE_RUN || mode == MODE_HOLD) // STAND SLEEP
-    {
-      mode = MODE_SLEEP;
-      standSleep = true;
-      armed = false;
-      setTriacPower(0);
-      BUZZ(150, 1);
-    }
-    return;
+    standSleep = true;
+    setMode(MODE_SLEEP);
+    BUZZ(150, 1);
   }
-
-  goneSeconds = (millis() - sleepmillis) / 1000UL;
-
-  int8_t currentPos = encoder.getPosition();
-
-  if (currentPos != lastEncoderPos && mode != MODE_SLEEP && mode != MODE_OFF)
+  else if (activeMode(m) && time2sleep > 0 && idleMin >= time2sleep)
   {
-    lastEncoderPos = currentPos;
-    sleepmillis = millis(); // Reset sleep counter on any rotation
-  }
-
-  if (mode != MODE_SLEEP && mode != MODE_OFF && time2sleep > 0 && (goneSeconds / 60) >= time2sleep) // TIME SLEEP
-  {
-    mode = MODE_SLEEP;
-    armed = false;
     standSleep = false;
-    setTriacPower(0);
+    setMode(MODE_SLEEP);
     BUZZ(400, 2);
-    lastEncoderPos = 0;
   }
-
-  if (mode != MODE_OFF && time2off > 0 && (goneSeconds / 60) >= time2off) // TIME OFF
+  else if (m == MODE_SLEEP && time2off > 0 && idleMin >= time2off)
   {
-    mode = MODE_OFF;
-    armed = false;
-    setTriacPower(0);
+    standSleep = false;
+    setMode(MODE_OFF);
     BUZZ(400, 1);
-    lastEncoderPos = 0;
   }
 }
 
-// ============================================================================
-//  LED  (common-anode: LOW = on)
-// ============================================================================
+// common-anode LED: LOW = on
+static inline bool blinkPhase(uint32_t interval)
+{
+  if (interval < 50)
+    interval = 50;
+  return (millis() / interval) & 1;
+}
+
 void LED_Handler()
 {
-  uint8_t LED = 0; // 0 = BLINK || 1 = RED || 2 = GREEN || 3 = BLUE || 4 RED_BLNK 5 GREEN_BLNK 6 BLUE_BLNK
+  bool r = false, g = false, b = false; // true = lit
+  bool hot = tcTemp > 60;
 
   switch (mode)
   {
   case MODE_OFF:
-    if (CurrentTemp > 60)
-      LED = 1;
+    r = hot;
     break;
-
   case MODE_SLEEP:
-    if (CurrentTemp > 60)
-      LED = 1;
+    if (hot)
+      r = true;
     else
-    {
-      LED_BLINK(LED_G_PIN, 2000);
-      LED = 5;
-    }
-
+      g = blinkPhase(1000);
     break;
   case MODE_RUN:
-  {
-
-    LED_BLINK(LED_R_PIN, (uint16_t)map(Output, 100, 0, 100, 3000));
-    LED = 4;
-  }
-  break;
-
-  case MODE_HOLD:
-    LED = 1;
+    r = blinkPhase((uint32_t)map((long)outputPct, 100, 0, 100, 3000));
     break;
-
+  case MODE_HOLD:
+    r = true;
+    break;
   case MODE_COOLDOWN:
-
-    LED_BLINK(LED_B_PIN, (uint16_t)map(fanOutput, FAN_MAX, FAN_MIN, 100, 3000));
-    LED = 6;
+    b = blinkPhase((uint32_t)map((long)fanDrive, FAN_MAX, FAN_MIN, 100, 3000));
     break;
   }
-
-  if (LED != 4)
-    digitalWrite(LED_R_PIN, LED != 1 ? HIGH : LOW);
-  if (LED != 5)
-    digitalWrite(LED_G_PIN, LED != 2 ? HIGH : LOW);
-  if (LED != 6)
-    digitalWrite(LED_B_PIN, LED != 3 ? HIGH : LOW);
-
-  /*
-  bool r = HIGH, g = HIGH, b = HIGH;
-
-  switch (mode)
-  {
-  case MODE_SLEEP:
-    if (CurrentTemp < 60)
-      b = LOW;
-    break;
-
-  case MODE_RUN:
-    uint32_t CurrentMillis = millis();
-    uint8_t blinkspeed = 1; // Seconds
-    if (CurrentMillis - LEDpreviousMillis >= (blinkspeed * 1000))
-    {
-      digitalWrite(LED_R_PIN, !digitalRead(LED_R_PIN));
-      LEDpreviousMillis = CurrentMillis;
-    }
-    break;
-  case MODE_HOLD:
-  {
-    digitalWrite(LED_R_PIN, LOW);
-  }
-  break;
-  }
-
-  // digitalWrite(LED_R_PIN, r);
-  digitalWrite(LED_G_PIN, g);
-  digitalWrite(LED_B_PIN, b);
-  */
+  digitalWrite(LED_R_PIN, r ? LOW : HIGH);
+  digitalWrite(LED_G_PIN, g ? LOW : HIGH);
+  digitalWrite(LED_B_PIN, b ? LOW : HIGH);
 }
 
-void LED_BLINK(uint8_t color_pin, uint16_t duration)
+void LogicTask(void *)
 {
-  uint32_t CurrentMillis = millis();
-  if (CurrentMillis - LEDpreviousMillis >= duration)
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;)
   {
-    digitalWrite(color_pin, !digitalRead(color_pin));
-    LEDpreviousMillis = CurrentMillis;
+    logicBeat = millis();
+
+    StandCheck();
+    handleButton();
+    STARTCheck();
+
+    if (menuDepth == 0)
+    {
+      processButton();
+      SLEEPCheck();
+    }
+    else if (!uiOwnsButton)
+    {
+      shortPress = false; // plain menus poll the pin themselves
+      longPress = false;
+    }
+
+    CoolCheck();
+    FanControl();
+    LED_Handler();
+
+    // Control task stalled? kill the heater
+    if ((uint32_t)(millis() - controlBeat) > CONTROL_STALL_MS)
+      heaterCut();
+
+    vTaskDelayUntil(&lastWake, tms(LOGIC_MS));
   }
 }
 
 // ============================================================================
-//  MAIN SCREEN  — unchanged from user version
+//  ROTARY ENCODER  (UI task only)
+// ============================================================================
+float rotaryMin, rotaryMax, rotaryStep, rotaryOffset, rotaryBaseValue;
+
+void rotaryISR() { encoder.tick(); }
+
+void setRotary(float rmin, float rmax, float rstep, float rvalue)
+{
+  rotaryMin = rmin;
+  rotaryMax = rmax;
+  rotaryStep = rstep;
+  rotaryBaseValue = rvalue;
+  rotaryOffset = encoder.getPosition();
+}
+
+float getRotary()
+{
+  int16_t delta = (int16_t)(encoder.getPosition() - rotaryOffset);
+  float value = rotaryBaseValue + delta * rotaryStep;
+  if (value < rotaryMin)
+  {
+    value = rotaryMin;
+    rotaryOffset = encoder.getPosition();
+    rotaryBaseValue = rotaryMin;
+  }
+  if (value > rotaryMax)
+  {
+    value = rotaryMax;
+    rotaryOffset = encoder.getPosition();
+    rotaryBaseValue = rotaryMax;
+  }
+  return value;
+}
+
+void ROTARYCheck()
+{
+  static uint16_t lastSet = 0;
+  uint16_t s = (uint16_t)getRotary();
+  SetTemp = s;
+  if (s != lastSet)
+  {
+    lastSet = s;
+    userActivity = true;
+  }
+}
+
+// ============================================================================
+//  UI: faults
+// ============================================================================
+void UIFaultCheck()
+{
+  uint8_t f = faultPending;
+  if (f == FAULT_NONE)
+    return;
+
+  menuEnter();
+  faultPending = FAULT_NONE; // heater already cut, mode already OFF
+  if (f == FAULT_OVERTEMP)
+    MessageScreen(OverTEMPmessage, 2);
+  else
+    MessageScreen(SensorMessage, 2);
+  menuExit();
+  sleepmillis = millis();
+}
+
+// ============================================================================
+//  MAIN SCREEN
 // ============================================================================
 void MainScreen()
 {
+  Telemetry t = teleGet();
+  uint8_t m = mode;
+  uint8_t fd = fanDrive;
+  uint16_t setT = SetTemp;
 
-  uint8_t fanPct;
+  uint8_t fanPct = (fd < FAN_MIN) ? 0 : (uint8_t)map(fd, FAN_MIN, FAN_MAX, 1, 100);
+  uint8_t pwrPct = (m == MODE_OFF) ? 0 : t.pct;
 
-  if (FAN_INV)
-    fanPct = (uint8_t)map(fanOutput, FAN_MIN, FAN_MAX, 100, 0);
-  else
-    fanPct = (uint8_t)map(fanOutput, FAN_MIN, FAN_MAX, 0, 100);
-
-  uint8_t pwrPct = (uint8_t)Output;
+  int32_t remaining = (int32_t)time2sleep * 60 - (int32_t)idleSeconds;
 
   u8g.firstPage();
   do
   {
-    checkTriac();
-    Protect();
-
     u8g.setFont(u8g2_font_9x15_tf);
     u8g.setFontPosTop();
 
-    u8g.setCursor(0, 0);
-    if (!armed)
-    {
-      u8g.drawStr(0, 0, "DISARMED");
-    }
-    else
-    {
+    // ── Top bar ─────────────────────────────────────────────────────────
+    if (activeMode(m))
       u8g.drawButtonUTF8(0, 0, U8G2_BTN_INV, 15, 1, 1, "ARMED");
-    }
+    else
+      u8g.drawStr(0, 0, "DISARMED");
 
-    u8g.setCursor(58, 0);
-
-    if (time2sleep > 0 && armed && (time2sleep * 60) - goneSeconds <= 60)
+    if (activeMode(m) && time2sleep > 0 && remaining >= 0 && remaining <= 60)
     {
-      u8g.print((time2sleep * 60) - goneSeconds);
+      u8g.setCursor(58, 0);
+      u8g.print((int)remaining);
     }
 
     u8g.setCursor(90, 0);
-
-    switch (mode)
+    switch (m)
     {
     case MODE_OFF:
       u8g.print(F("OFF"));
@@ -933,71 +1133,62 @@ void MainScreen()
 
     u8g.drawHLine(0, 14, 128);
 
+    // ── Centre: large temperature (calibrated tip value) ───────────────
     u8g.setFont(u8g2_font_fub25_tf);
     u8g.setFontPosTop();
-
-    if (CurrentTemp > TEMP_MAX)
+    if (!t.tcOK)
+    {
+      u8g.setCursor(35, 17);
+      u8g.print(F("---"));
+    }
+    else if (t.tip > TEMP_MAX)
     {
       u8g.setCursor(35, 17);
       u8g.print(F("OVT"));
     }
     else
     {
-      // clang-format off
-      u8g.setCursor((CurrentTemp < 10) ? 85 : (CurrentTemp < 100) ? 68 : 48,17);
-      u8g.print((uint16_t)CurrentTemp);
-      
+      uint16_t v = (t.tip < 0) ? 0 : (uint16_t)t.tip;
+      u8g.setCursor((v < 10) ? 85 : (v < 100) ? 68 : 48, 17);
+      u8g.print(v);
     }
 
     u8g.setFont(u8g2_font_9x15_tf);
     u8g.setFontPosTop();
     u8g.setCursor(106, 30);
-    u8g.print(F("\xb0""C"));
+    u8g.print(DEG "C");
 
-    u8g.drawHLine(0, 48, 128);
-
-    u8g.setCursor(0, 51);
-    u8g.print(pwrPct);
-    u8g.print(F("%"));
-
-    u8g.setCursor(43, 51);
-    u8g.print(F("SET:"));
-    if (SetTemp < 100)
-    {
-      u8g.setCursor(89, 51);
-    }
-    else
-    {
-      u8g.setCursor(80, 51);
-    }
-    u8g.print(SetTemp);
-    u8g.print(F("\xb0""C"));
-
-    // clang-format on
-
+    // ── Left column: fan ────────────────────────────────────────────────
     u8g.setCursor(0, 18);
     u8g.print(F("FAN"));
     u8g.setCursor(0, 33);
-
     if (fanPct >= 99)
-    {
       u8g.drawButtonUTF8(0, 34, U8G2_BTN_INV, 5, 1, 1, "MAX");
-    }
     else if (fanPct == 0)
-    {
       u8g.drawButtonUTF8(0, 34, U8G2_BTN_INV, 5, 1, 1, "OFF");
-    }
     else
     {
       u8g.print(fanPct);
       u8g.print(F("%"));
     }
 
+    // ── Bottom bar ──────────────────────────────────────────────────────
+    u8g.drawHLine(0, 48, 128);
+    u8g.setCursor(0, 51);
+    u8g.print(pwrPct);
+    u8g.print(F("%"));
+
+    u8g.setCursor(43, 51);
+    u8g.print(F("SET:"));
+    u8g.setCursor((setT < 100) ? 89 : 80, 51);
+    u8g.print(setT);
+    u8g.print(DEG "C");
+
   } while (u8g.nextPage());
 }
 
 // ============================================================================
-//  MENU SCREEN
+//  MENU SCREENS  (UI task; blocking loops are harmless in an RTOS)
 // ============================================================================
 uint8_t MenuScreen(const char *Items[], uint8_t n, uint8_t selected)
 {
@@ -1005,15 +1196,16 @@ uint8_t MenuScreen(const char *Items[], uint8_t n, uint8_t selected)
   int8_t arrow = selected ? 1 : 0;
   setRotary(0, n - 2, 1, selected);
   bool lastbtn = !digitalRead(ENC_SW_PIN);
+
   do
   {
     selected = (uint8_t)getRotary();
     arrow = (int8_t)constrain(arrow + selected - lastsel, 0, 2);
     lastsel = selected;
+
     u8g.firstPage();
     do
     {
-      checkTriac();
       u8g.setFont(u8g2_font_9x15_tf);
       u8g.setFontPosTop();
       u8g.drawStr(0, 0, Items[0]);
@@ -1025,20 +1217,20 @@ uint8_t MenuScreen(const char *Items[], uint8_t n, uint8_t selected)
           u8g.drawStr(12, 16 * (i + 1), Items[idx]);
       }
     } while (u8g.nextPage());
+
     if (lastbtn && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbtn = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbtn);
-  if (beepEnable)
-    BUZZ(60, 1);
+
+  BUZZ(60, 1);
   return selected;
 }
 
-// ============================================================================
-//  MESSAGE SCREEN
-// ============================================================================
+// Waits for press AND release, then flushes the button state machine
 void MessageScreen(const char *Items[], uint8_t n)
 {
   bool lastbtn = !digitalRead(ENC_SW_PIN);
@@ -1054,123 +1246,136 @@ void MessageScreen(const char *Items[], uint8_t n)
     for (uint8_t i = 0; i < n; i++)
       u8g.drawStr(4, 4 + i * 15, Items[i]);
   } while (u8g.nextPage());
+
   do
   {
     if (lastbtn && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbtn = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbtn);
+
+  while (!digitalRead(ENC_SW_PIN))
+    vTaskDelay(tms(5));
+  vTaskDelay(tms(20));
+  buttonFlush();
 }
 
-// ============================================================================
-//  INPUT SCREEN
-// ============================================================================
 float InputScreen(const char *Items[], bool isfloat)
 {
   bool lastbtn = !digitalRead(ENC_SW_PIN);
   float value = 0;
   do
   {
-
     value = getRotary();
-
     u8g.firstPage();
     do
     {
-      checkTriac();
       u8g.setFont(u8g2_font_9x15_tf);
       u8g.setFontPosTop();
       u8g.drawStr(0, 0, Items[0]);
       u8g.setCursor(0, 32);
       u8g.print(F("> "));
-
-      if (value == 0.0f)
-      {
+      if (!isfloat && value == 0.0f)
         u8g.print(F("Disabled"));
-      }
       else
       {
-        if (!isfloat)
-        {
-          int val = (int)value;
-          u8g.print(val);
-        }
+        if (isfloat)
+          u8g.print(value, 1);
         else
-        {
-          u8g.print(value);
-        }
+          u8g.print((int)value);
         u8g.print(F(" "));
         u8g.print(Items[1]);
       }
-
     } while (u8g.nextPage());
+
     if (lastbtn && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbtn = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbtn);
   return value;
 }
 
-// ============================================================================
-//  INFO SCREEN
-// ============================================================================
+// Values come from telemetry; the triac is forbidden inside Setup
 void InfoScreen()
 {
-  bool lastbtn = !digitalRead(ENC_SW_PIN);
-  do
+  uiOwnsButton = true;
+  buttonFlush();
+  bool exiting = false;
+
+  while (!exiting)
   {
+    Telemetry t = teleGet();
+    uint8_t fd = fanDrive;
+
     u8g.firstPage();
     do
     {
-      checkTriac();
-      SENSORCheck();
-      u8g.setFont(u8g2_font_9x15_tf);
+      u8g.setFont(u8g2_font_6x12_tf);
       u8g.setFontPosTop();
+
       u8g.setCursor(0, 0);
-      u8g.print(F("FW:  "));
-      u8g.print(F(VERSION));
-      u8g.setCursor(0, 16);
-      u8g.print(F("TC:  "));
-      u8g.print(SmoothedTEMP);
+      u8g.print(F("FW:" VERSION));
+
+      u8g.setCursor(0, 12);
+      u8g.print(F("RAW:"));
+      u8g.print(t.raw, 1);
+      u8g.print(F(" TC:"));
+      u8g.print((int)t.tc);
+
+      u8g.setCursor(0, 24);
+      u8g.print(F("TIP:"));
+      if (t.tcOK)
+        u8g.print((int)t.tip);
+      else
+        u8g.print(F("NOTC"));
+      u8g.print(F(" CAL:"));
+      u8g.print((t.tc > CAL_START_C && fd >= FAN_MIN) ? F("ON") : F("OFF"));
+
+      u8g.setCursor(0, 36);
+      u8g.print(F("PWR:"));
+      u8g.print((int)t.pct);
+      u8g.print(F("% FAN:"));
+      u8g.print((int)fd);
+
       u8g.setCursor(0, 48);
-      u8g.print(F("Pwr: "));
-      u8g.print((uint8_t)Output);
-      u8g.print(F(" %"));
+      u8g.print(F("OFS:"));
+      u8g.print(TempOffset, 1);
     } while (u8g.nextPage());
-    if (lastbtn && digitalRead(ENC_SW_PIN))
-    {
-      delay(10);
-      lastbtn = false;
-    }
-  } while (digitalRead(ENC_SW_PIN) || lastbtn);
+
+    if (takeEvent(shortPress) || takeEvent(longPress))
+      exiting = true;
+    vTaskDelay(tms(50));
+  }
+
+  uiOwnsButton = false;
+  buttonFlush();
 }
 
-// ============================================================================
-//  SETTINGS SCREENS
-// ============================================================================
 void TempScreen()
 {
   uint8_t sel = 0;
   bool repeat = true;
   while (repeat)
   {
-    sel = MenuScreen(TempItems, 5, sel); // 5 items: header + 3 settings + return
+    sel = MenuScreen(TempItems, 5, sel);
     switch (sel)
     {
     case 0:
       setRotary(TEMP_MIN, TEMP_MAX, TEMP_STEP, DefaultTemp);
-      DefaultTemp = InputScreen(DefaultTempItems);
+      DefaultTemp = (uint16_t)InputScreen(DefaultTempItems);
       break;
     case 1:
       setRotary(20, 200, TEMP_STEP, SleepTemp);
-      SleepTemp = InputScreen(SleepTempItems);
+      SleepTemp = (uint16_t)InputScreen(SleepTempItems);
       break;
     case 2:
-      setRotary(-100.0, 100.00, 0.10, TempOffset);
+      setRotary(-100.0f, 100.0f, 0.1f, TempOffset);
       TempOffset = InputScreen(OffsetItems, true);
       break;
     default:
@@ -1202,12 +1407,13 @@ void TimerScreen()
   }
 }
 
+// menuEnter() was done by the Logic task on the long press; released here.
 void SetupScreen()
 {
-  setTriacPower(0);
   uint16_t savedTemp = SetTemp;
   uint8_t sel = 0;
   bool repeat = true;
+
   while (repeat)
   {
     sel = MenuScreen(SetupItems, 6, sel);
@@ -1229,10 +1435,13 @@ void SetupScreen()
       repeat = false;
     }
   }
-  saveSettings();
+
+  saveSettings(); // triac is off here (menuDepth > 0)
+  userActivity = true;
   SetTemp = savedTemp;
   setRotary(TEMP_MIN, TEMP_MAX, TEMP_STEP, SetTemp);
-  sleepmillis = millis();
+  menuExit();
+  buttonFlush(); // the "Return" press must not wake the gun
 }
 
 // ============================================================================
@@ -1243,12 +1452,14 @@ void loadSettings()
   EEPROM.get(0, settings);
   if (settings.signature != EEPROM_IDENT)
   {
+    memset(&settings, 0, sizeof(settings));
     settings.signature = EEPROM_IDENT;
     settings.DefaultTemp = TEMP_DEFAULT;
     settings.SleepTemp = TEMP_SLEEP;
     settings.time2sleep = TIME2SLEEP;
     settings.time2off = TIME2OFF;
     settings.beepEnable = BEEP_ENABLE;
+    settings.tempOffset = 0;
     EEPROM.put(0, settings);
     EEPROM.commit();
   }
@@ -1258,6 +1469,11 @@ void loadSettings()
   time2off = settings.time2off;
   beepEnable = settings.beepEnable;
   TempOffset = settings.tempOffset;
+
+  if (DefaultTemp < TEMP_MIN || DefaultTemp > TEMP_MAX)
+    DefaultTemp = TEMP_DEFAULT;
+  if (isnan(TempOffset) || TempOffset < -100.0f || TempOffset > 100.0f)
+    TempOffset = 0;
 }
 
 void saveSettings()
@@ -1270,106 +1486,155 @@ void saveSettings()
   settings.beepEnable = beepEnable;
   settings.tempOffset = TempOffset;
   EEPROM.put(0, settings);
-  EEPROM.commit();
+  EEPROM.commit(); // stalls the whole MCU briefly: triac must be OFF here
 }
 
 // ============================================================================
-//  SETUP
+//  UI TASK
+// ============================================================================
+void UITask(void *)
+{
+  if (wdtResetFlag)
+  {
+    menuEnter();
+    MessageScreen(WdtMessage, 3);
+    menuExit();
+  }
+
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    if (setupRequested)
+    {
+      setupRequested = false;
+      SetupScreen();
+    }
+
+    ROTARYCheck();
+    UIFaultCheck();
+    MainScreen();
+
+    vTaskDelayUntil(&lastWake, tms(DRAW_INTERVAL));
+  }
+}
+
+// ============================================================================
+//  SETUP / LOOP
 // ============================================================================
 void setup()
 {
+  // Outputs safe before anything else
+  pinMode(TRIAC_PIN, OUTPUT);
+  pinMode(PROTECT_PIN, OUTPUT);
+  digitalWrite(TRIAC_PIN, LOW);
+  digitalWrite(PROTECT_PIN, LOW);
+
+#if WATCHDOG_ENABLE
+  wdtResetFlag = IWatchdog.isReset(true);
+#endif
 
   pinMode(ZC_PIN, INPUT);
-  pinMode(PROTECT_PIN, OUTPUT);
-  pinMode(TRIAC_PIN, OUTPUT);
   pinMode(FAN_PWM_PIN, OUTPUT);
-
   pinMode(FAN_POT_PIN, INPUT_ANALOG);
   pinMode(START_PIN, INPUT_PULLUP);
   pinMode(REED_PIN, INPUT_PULLUP);
   pinMode(ENC_DT_PIN, INPUT_PULLUP);
   pinMode(ENC_CLK_PIN, INPUT_PULLUP);
   pinMode(ENC_SW_PIN, INPUT_PULLUP);
-
   pinMode(LED_R_PIN, OUTPUT);
   pinMode(LED_G_PIN, OUTPUT);
   pinMode(LED_B_PIN, OUTPUT);
   pinMode(BUZZ_PIN, OUTPUT);
-
-  digitalWrite(PROTECT_PIN, LOW);
-  digitalWrite(TRIAC_PIN, LOW);
   digitalWrite(BUZZ_PIN, LOW);
+  digitalWrite(LED_R_PIN, HIGH);
+  digitalWrite(LED_G_PIN, HIGH);
+  digitalWrite(LED_B_PIN, HIGH);
 
-  analogWrite(FAN_PWM_PIN, 0);
+  analogWriteFrequency(25000);
+  analogWrite(FAN_PWM_PIN, FAN_INV ? 255 : 0);
+  analogReadResolution(12);
 
-  attachInterrupt(digitalPinToInterrupt(ZC_PIN), zeroCrossISR, FALLING);
-  attachInterrupt(digitalPinToInterrupt(ENC_DT_PIN), rotaryISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(ENC_CLK_PIN), rotaryISR, CHANGE);
-
+  u8g.setBusClock(400000);
   u8g.begin();
   u8g.enableUTF8Print();
 
-  if (digitalRead(PROTECT_PIN) == LOW && digitalRead(TRIAC_PIN) == LOW)
+  safetyOK = (digitalRead(PROTECT_PIN) == LOW && digitalRead(TRIAC_PIN) == LOW);
+  if (!safetyOK)
   {
-    staticsafetycheck = true;
-    dynamicsfetycheck = true;
-  }
-  else
-  {
-    while (1)
+    for (;;)
     {
       MessageScreen(InternalError, 2);
     }
   }
 
-  analogWriteFrequency(25000);
-  analogReadResolution(12);
-  enableDWT();
   loadSettings();
 
-  ctrl.SetOutputLimits(0, 100);
-  ctrl.SetMode(AUTOMATIC);
+  // Triac timer: 1 MHz tick, two compare channels (gate on / gate off)
+  triacTimer = new HardwareTimer(TRIAC_TIMER);
+  triacTimer->setPrescaleFactor(triacTimer->getTimerClkFreq() / 1000000UL);
+  triacTimer->setOverflow(0xFFFF, TICK_FORMAT);
+  triacTimer->setMode(1, TIMER_OUTPUT_COMPARE);
+  triacTimer->setMode(2, TIMER_OUTPUT_COMPARE);
+  triacTimer->setCaptureCompare(1, 0xFFFF, TICK_COMPARE_FORMAT);
+  triacTimer->setCaptureCompare(2, 0xFFFF, TICK_COMPARE_FORMAT);
+  triacTimer->attachInterrupt(1, triacFireCb);
+  triacTimer->attachInterrupt(2, triacEndCb);
+  triacTimer->setInterruptPriority(1, 0);
+  triacTimer->resume();
 
-  SetTemp = DefaultTemp;
-  armed = false;
-  mode = MODE_OFF;
+  attachInterrupt(digitalPinToInterrupt(ZC_PIN), zeroCrossISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(ENC_DT_PIN), rotaryISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_CLK_PIN), rotaryISR, CHANGE);
+  // The ZC ISR never calls FreeRTOS, so it may sit above the syscall
+  // priority and keep its timing even inside critical sections.
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 1, 0); // PA0
+
+  ctrl.SetSampleTime(FRAME_MS - 20); // Compute() runs once per frame
+  ctrl.SetOutputLimits(0, 100);
+  ctrl.SetMode(MANUAL);
   pidActive = false;
 
-  sleepmillis = millis();
-
+  SetTemp = DefaultTemp;
   setRotary(TEMP_MIN, TEMP_MAX, TEMP_STEP, DefaultTemp);
 
+  // Prime the temperature so cooldown is correct right after boot
+  for (uint8_t i = 0; i < 3 && !tcValid; i++)
+  {
+    delay(250);
+    SENSORCheck();
+  }
+  publishTelemetry();
+
+  mode = MODE_OFF;
+  sleepmillis = millis();
+  controlBeat = millis();
+  logicBeat = millis();
+
+  buzzerQueue = xQueueCreate(4, sizeof(BuzzCmd));
+  if (!buzzerQueue)
+    fatalHalt();
+
+  if (xTaskCreate(ControlTask, "ctl", STACK_CONTROL, NULL, PRIO_CONTROL, &controlTaskHandle) != pdPASS)
+    fatalHalt();
+  if (xTaskCreate(LogicTask, "log", STACK_LOGIC, NULL, PRIO_LOGIC, NULL) != pdPASS)
+    fatalHalt();
+  if (xTaskCreate(BuzzerTask, "buz", STACK_BUZZER, NULL, PRIO_BUZZER, NULL) != pdPASS)
+    fatalHalt();
+  if (xTaskCreate(UITask, "ui", STACK_UI, NULL, PRIO_UI, NULL) != pdPASS)
+    fatalHalt();
+
   BUZZ(300, 2);
+
+#if WATCHDOG_ENABLE
+  IWatchdog.begin(WATCHDOG_US);
+#endif
+
+  vTaskStartScheduler(); // does not return
+  fatalHalt();
 }
 
-// ============================================================================
-//  LOOP
-// ============================================================================
 void loop()
 {
-  checkTriac();
-
-  uint32_t now = millis();
-
-  if (now - sensorPreviousMillis >= SENSOR_INTERVAL)
-  {
-    sensorPreviousMillis = now;
-    SENSORCheck();
-    Thermostat();
-    SLEEPCheck();
-  }
-
-  FanControl();
-  handleButton();
-  processButton();
-  STARTCheck();
-  SetTemp = (uint16_t)getRotary();
-  Protect();
-  LED_Handler();
-
-  if (now - displayPreviousMillis >= DISPLAY_INTERVAL)
-  {
-    displayPreviousMillis = now;
-    MainScreen();
-  }
+  // never reached: everything runs in tasks
 }
