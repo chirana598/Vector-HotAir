@@ -1134,7 +1134,7 @@ void MainScreen()
     u8g.drawHLine(0, 14, 128);
 
     // ── Centre: large temperature (calibrated tip value) ───────────────
-    u8g.setFont(u8g2_font_fub25_tf);
+    u8g.setFont(u8g2_font_fub25_tn);
     u8g.setFontPosTop();
     if (!t.tcOK)
     {
